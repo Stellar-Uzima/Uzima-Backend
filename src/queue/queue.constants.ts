@@ -14,6 +14,9 @@ export const DATA_PROCESSING_QUEUE = 'data-processing-queue' as const;
 // Dead Letter Queue for failed reward jobs
 export const REWARD_DEAD_LETTER_QUEUE = 'reward-dead-letter-queue' as const;
 
+// Dead letters from non-reward queues are retained here for admin review.
+export const BACKGROUND_DEAD_LETTER_QUEUE = 'background-dead-letter-queue' as const;
+
 // Job name for entries on the dead letter queue. The producer (reward
 // processor) and the consumer (dead letter processor) must agree on it, so it
 // is a shared constant instead of two matching string literals.
@@ -36,8 +39,7 @@ export const TASK_REMINDER_JOB = 'task-reminder' as const;
 export const TASK_REMINDER_TEMPLATE = 'task-reminder' as const;
 
 // Queue Job Types for Task Verification Queue
-export const TASK_COMPLETION_VERIFICATION_JOB =
-  'task-completion-verification' as const;
+export const TASK_COMPLETION_VERIFICATION_JOB = 'task-completion-verification' as const;
 export const TASK_QUALITY_CHECK_JOB = 'task-quality-check' as const;
 export const TASK_APPROVAL_JOB = 'task-approval' as const;
 
@@ -54,12 +56,11 @@ export type QueueName =
   | typeof PROOF_VERIFICATION_QUEUE
   | typeof USER_ACTIVITY_QUEUE
   | typeof DATA_PROCESSING_QUEUE
-  | typeof REWARD_DEAD_LETTER_QUEUE;
+  | typeof REWARD_DEAD_LETTER_QUEUE
+  | typeof BACKGROUND_DEAD_LETTER_QUEUE;
 
 export type RewardJobType =
-  | typeof REWARD_DISTRIBUTION_JOB
-  | typeof REWARD_CALCULATION_JOB
-  | typeof REWARD_CLAIM_JOB;
+  typeof REWARD_DISTRIBUTION_JOB | typeof REWARD_CALCULATION_JOB | typeof REWARD_CLAIM_JOB;
 
 export type NotificationJobType =
   | typeof EMAIL_NOTIFICATION_JOB
@@ -72,16 +73,11 @@ export type TaskVerificationJobType =
   | typeof TASK_QUALITY_CHECK_JOB
   | typeof TASK_APPROVAL_JOB;
 
-export type DataProcessingJobType =
-  | typeof BULK_TASK_ASSIGNMENT_JOB
-  | typeof DATA_EXPORT_JOB;
+export type DataProcessingJobType = typeof BULK_TASK_ASSIGNMENT_JOB | typeof DATA_EXPORT_JOB;
 
 // All job types combined
 export type JobType =
-  | RewardJobType
-  | NotificationJobType
-  | TaskVerificationJobType
-  | DataProcessingJobType;
+  RewardJobType | NotificationJobType | TaskVerificationJobType | DataProcessingJobType;
 
 export interface BulkTaskAssignmentJobData {
   userIds: string[];

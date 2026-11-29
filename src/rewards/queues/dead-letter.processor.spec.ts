@@ -1,6 +1,6 @@
 import { DeadLetterJobData, DeadLetterProcessor } from './dead-letter.processor';
 import { REWARD_DISTRIBUTION_JOB } from '../../queue/queue.constants';
-import { DEFAULT_BACKOFF_MS, DEFAULT_JOB_ATTEMPTS } from '../../queue/queue-policy';
+import { buildBullBackoffOptions, DEFAULT_RETRY_POLICY } from '../../queue/queue-policy';
 
 describe('DeadLetterProcessor', () => {
   let processor: DeadLetterProcessor;
@@ -15,15 +15,14 @@ describe('DeadLetterProcessor', () => {
   const rewardQueue = { add: jest.fn() };
   const logger = { warn: jest.fn(), error: jest.fn(), log: jest.fn() };
 
-  const baseJobData = (
-    overrides: Partial<DeadLetterJobData> = {},
-  ): DeadLetterJobData => ({
+  const baseJobData = (overrides: Partial<DeadLetterJobData> = {}): DeadLetterJobData => ({
     userId: 'user-123',
     xlmAmount: 100,
     taskCompletionId: 'completion-123',
-    errorMessage: 'Payment failed',
+    errorMessage: 'Payment failed for patient@example.com token=secret',
     jobId: 'job-456',
     attemptsMade: 3,
+    maxAttempts: 3,
     jobType: REWARD_DISTRIBUTION_JOB,
     jobData: { taskId: 'task-789' },
     ...overrides,
@@ -31,10 +30,7 @@ describe('DeadLetterProcessor', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
-    processor = new DeadLetterProcessor(
-      failedRewardJobRepository as any,
-      rewardQueue as any,
-    );
+    processor = new DeadLetterProcessor(failedRewardJobRepository as any, rewardQueue as any);
     (processor as any).logger = logger;
   });
 
@@ -52,9 +48,12 @@ describe('DeadLetterProcessor', () => {
         userId: 'user-123',
         xlmAmount: 100,
         taskCompletionId: 'completion-123',
-        errorMessage: 'Payment failed',
+        errorMessage: 'Job failed with an unclassified error.',
+        errorCode: undefined,
+        failureCategory: 'unknown',
         jobId: 'job-456',
         attemptsMade: 3,
+        maxAttempts: 3,
         jobType: REWARD_DISTRIBUTION_JOB,
         jobData: { taskId: 'task-789', failureCategory: 'unknown' },
       });
@@ -72,7 +71,7 @@ describe('DeadLetterProcessor', () => {
       } as any);
 
       expect(failedRewardJobRepository.create).toHaveBeenCalledWith(
-        expect.objectContaining({ jobId: 'job-999' }),
+        expect.objectContaining({ jobId: 'job-999' })
       );
     });
 
@@ -91,9 +90,16 @@ describe('DeadLetterProcessor', () => {
       expect(failedRewardJobRepository.create).toHaveBeenCalledWith(
         expect.objectContaining({
           jobData: { taskId: 'task-789', failureCategory: 'network' },
-        }),
+        })
       );
-      expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('[network]'));
+      expect(failedRewardJobRepository.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          errorMessage: 'Job failed because a dependency was unreachable.',
+          errorCode: 'ECONNREFUSED',
+          failureCategory: 'network',
+        })
+      );
+      expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('[network/ECONNREFUSED]'));
     });
   });
 
@@ -115,7 +121,10 @@ describe('DeadLetterProcessor', () => {
       });
       expect(summary.total).toBe(5);
       expect(summary.byCategory).toMatchObject({ timeout: 3, validation: 1, unknown: 1 });
-      expect(summary.topErrors[0]).toEqual({ message: 'Request timed out', count: 2 });
+      expect(summary.topErrors[0]).toEqual({
+        message: 'Job failed because a dependency timed out.',
+        count: 2,
+      });
       expect(summary.topErrors).toHaveLength(4);
     });
 
@@ -167,11 +176,11 @@ describe('DeadLetterProcessor', () => {
           xlmAmount: 100,
         },
         {
-          attempts: DEFAULT_JOB_ATTEMPTS,
-          backoff: { type: 'exponential', delay: DEFAULT_BACKOFF_MS },
+          attempts: DEFAULT_RETRY_POLICY.maxAttempts,
+          backoff: buildBullBackoffOptions(DEFAULT_RETRY_POLICY),
           removeOnComplete: true,
           removeOnFail: false,
-        },
+        }
       );
       expect(failedRewardJobRepository.delete).toHaveBeenCalledWith('failed-123');
       expect(result).toEqual({ jobId: 'replay-456' });
@@ -181,7 +190,7 @@ describe('DeadLetterProcessor', () => {
       failedRewardJobRepository.findOne.mockResolvedValue(null);
 
       await expect(processor.replayFailedJob('non-existent')).rejects.toThrow(
-        'Failed reward job non-existent not found',
+        'Failed reward job non-existent not found'
       );
     });
 

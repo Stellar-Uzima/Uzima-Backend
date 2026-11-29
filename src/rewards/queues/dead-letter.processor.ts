@@ -12,11 +12,13 @@ import {
   REWARD_DISTRIBUTION_JOB,
 } from '../../queue/queue.constants';
 import {
-  DEFAULT_BACKOFF_MS,
-  DEFAULT_JOB_ATTEMPTS,
+  buildBullBackoffOptions,
+  buildSafeErrorContext,
+  DEFAULT_RETRY_POLICY,
   FailureCategory,
-  classifyFailure,
   emptyFailureCategoryCounts,
+  isFailureCategory,
+  sanitizeErrorCode,
 } from '../../queue/queue-policy';
 import { FailedRewardJob } from '../entities/failed-reward-job.entity';
 
@@ -25,6 +27,7 @@ export interface DeadLetterJobData {
   xlmAmount: number;
   taskCompletionId?: string;
   errorMessage: string;
+  errorCode?: string;
   /** Classified root cause, supplied by the reward processor when available. */
   failureCategory?: FailureCategory;
   jobId?: string;
@@ -54,7 +57,7 @@ export class DeadLetterProcessor {
   constructor(
     @InjectRepository(FailedRewardJob)
     private readonly failedRewardJobRepository: Repository<FailedRewardJob>,
-    @InjectQueue(REWARD_QUEUE) private readonly rewardQueue: Queue,
+    @InjectQueue(REWARD_QUEUE) private readonly rewardQueue: Queue
   ) {}
 
   /**
@@ -64,7 +67,7 @@ export class DeadLetterProcessor {
   @Process({ name: REWARD_DEAD_LETTER_JOB, concurrency: 3 })
   async handleDeadLetter(job: Job<DeadLetterJobData>) {
     this.logger.warn(
-      `Processing dead letter job ${job.id} for completion ${job.data.taskCompletionId}`,
+      `Processing dead letter job ${job.id} for completion ${job.data.taskCompletionId}`
     );
 
     const {
@@ -72,15 +75,19 @@ export class DeadLetterProcessor {
       xlmAmount,
       taskCompletionId,
       errorMessage,
+      errorCode,
       jobId,
       attemptsMade,
+      maxAttempts,
       jobType,
       jobData,
     } = job.data;
 
-    // Keep the classified root cause with the record so a failure "family"
-    // (timeout vs validation vs contract) is visible in the admin API.
-    const failureCategory = job.data.failureCategory ?? classifyFailure(errorMessage);
+    const errorContext = buildSafeErrorContext(errorMessage);
+    const failureCategory = isFailureCategory(job.data.failureCategory ?? '')
+      ? job.data.failureCategory
+      : errorContext.failureCategory;
+    const safeErrorCode = sanitizeErrorCode(errorCode) ?? errorContext.errorCode;
     const persistedJobData: Record<string, unknown> = {
       ...(jobData ?? {}),
       failureCategory,
@@ -91,9 +98,12 @@ export class DeadLetterProcessor {
       userId,
       xlmAmount,
       taskCompletionId,
-      errorMessage,
+      errorMessage: errorContext.message,
+      errorCode: safeErrorCode,
+      failureCategory,
       jobId: jobId || job.id?.toString(),
       attemptsMade,
+      maxAttempts: maxAttempts ?? DEFAULT_RETRY_POLICY.maxAttempts,
       jobType,
       jobData: persistedJobData,
     });
@@ -101,8 +111,8 @@ export class DeadLetterProcessor {
     await this.failedRewardJobRepository.save(failedJob);
 
     this.logger.error(
-      `Dead letter recorded for user ${userId}, completion ${taskCompletionId}: ` +
-        `[${failureCategory}] ${errorMessage}`,
+      `Dead letter recorded for reward job ${jobId || job.id?.toString()}: ` +
+        `[${failureCategory}${safeErrorCode ? `/${safeErrorCode}` : ''}]`
     );
 
     return { success: true, failedJobId: failedJob.id };
@@ -127,11 +137,14 @@ export class DeadLetterProcessor {
     const errorCounts = new Map<string, number>();
 
     for (const failedJob of failedJobs) {
-      byCategory[classifyFailure(failedJob.errorMessage)] += 1;
-      errorCounts.set(
-        failedJob.errorMessage,
-        (errorCounts.get(failedJob.errorMessage) ?? 0) + 1,
-      );
+      const errorContext = buildSafeErrorContext(failedJob.errorMessage);
+      const failureCategory = isFailureCategory(failedJob.failureCategory)
+        ? failedJob.failureCategory
+        : errorContext.failureCategory;
+      byCategory[failureCategory] += 1;
+      const errorCode = sanitizeErrorCode(failedJob.errorCode) ?? errorContext.errorCode;
+      const message = errorCode ? `${errorContext.message} (${errorCode})` : errorContext.message;
+      errorCounts.set(message, (errorCounts.get(message) ?? 0) + 1);
     }
 
     const topErrors = Array.from(errorCounts.entries())
@@ -164,22 +177,17 @@ export class DeadLetterProcessor {
         xlmAmount: failedJob.xlmAmount,
       },
       {
-        attempts: DEFAULT_JOB_ATTEMPTS,
-        backoff: {
-          type: 'exponential',
-          delay: DEFAULT_BACKOFF_MS,
-        },
+        attempts: DEFAULT_RETRY_POLICY.maxAttempts,
+        backoff: buildBullBackoffOptions(DEFAULT_RETRY_POLICY),
         removeOnComplete: true,
         removeOnFail: false,
-      },
+      }
     );
 
     // Delete from failed jobs after successful replay initiation
     await this.failedRewardJobRepository.delete(failedJobId);
 
-    this.logger.log(
-      `Replayed failed job ${failedJobId} as ${replayJob.id}`,
-    );
+    this.logger.log(`Replayed failed job ${failedJobId} as ${replayJob.id}`);
 
     return { jobId: replayJob.id?.toString() || '' };
   }

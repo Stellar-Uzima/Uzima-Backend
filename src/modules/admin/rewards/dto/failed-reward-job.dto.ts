@@ -36,10 +36,19 @@ export class FailedRewardJobResponseDto {
   errorMessage: string;
 
   @ApiPropertyOptional()
+  errorCode?: string;
+
+  @ApiProperty()
+  failureCategory: string;
+
+  @ApiPropertyOptional()
   jobId?: string;
 
   @ApiProperty()
   attemptsMade: number;
+
+  @ApiProperty()
+  maxAttempts: number;
 
   @ApiProperty()
   jobType: string;
