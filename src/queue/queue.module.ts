@@ -3,6 +3,7 @@ import { BullModule } from '@nestjs/bull';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { redisConfig } from '../config/redis.config';
 import {
+  BACKGROUND_DEAD_LETTER_QUEUE,
   REWARD_QUEUE,
   NOTIFICATION_QUEUE,
   TASK_VERIFICATION_QUEUE,
@@ -11,7 +12,13 @@ import {
   DATA_PROCESSING_QUEUE,
   REWARD_DEAD_LETTER_QUEUE,
 } from './queue.constants';
-import { DEFAULT_BACKOFF_MS, DEFAULT_JOB_ATTEMPTS } from './queue-policy';
+import {
+  buildBullBackoffOptions,
+  calculateRetryDelay,
+  CUSTOM_BACKOFF_STRATEGY,
+  DEFAULT_RETRY_POLICY,
+  resolveRetryPolicy,
+} from './queue-policy';
 
 @Module({
   imports: [
@@ -29,13 +36,33 @@ import { DEFAULT_BACKOFF_MS, DEFAULT_JOB_ATTEMPTS } from './queue-policy';
             tls: redisConfigObj.tls ? {} : undefined,
           },
           defaultJobOptions: {
-            attempts: DEFAULT_JOB_ATTEMPTS,
-            backoff: {
-              type: 'exponential',
-              delay: DEFAULT_BACKOFF_MS,
-            },
+            attempts: DEFAULT_RETRY_POLICY.maxAttempts,
+            backoff: buildBullBackoffOptions(DEFAULT_RETRY_POLICY),
             removeOnComplete: true,
             removeOnFail: false,
+          },
+          settings: {
+            backoffStrategies: {
+              [CUSTOM_BACKOFF_STRATEGY]: (
+                attemptsMade: number,
+                _error: Error,
+                options?: {
+                  delay?: number;
+                  strategy?: 'fixed' | 'exponential';
+                  maxDelayMs?: number;
+                  jitterRatio?: number;
+                }
+              ) =>
+                calculateRetryDelay(
+                  attemptsMade,
+                  resolveRetryPolicy({
+                    baseDelayMs: options?.delay,
+                    strategy: options?.strategy,
+                    maxDelayMs: options?.maxDelayMs,
+                    jitterRatio: options?.jitterRatio,
+                  })
+                ),
+            },
           },
           prefix: 'uzima', // Redis key prefix
         };
@@ -88,6 +115,13 @@ import { DEFAULT_BACKOFF_MS, DEFAULT_JOB_ATTEMPTS } from './queue-policy';
     // Dead Letter Queue for failed reward jobs - no limiter, all failed jobs go here
     BullModule.registerQueue({
       name: REWARD_DEAD_LETTER_QUEUE,
+    }),
+    BullModule.registerQueue({
+      name: BACKGROUND_DEAD_LETTER_QUEUE,
+      defaultJobOptions: {
+        removeOnComplete: false,
+        removeOnFail: false,
+      },
     }),
   ],
   exports: [BullModule],

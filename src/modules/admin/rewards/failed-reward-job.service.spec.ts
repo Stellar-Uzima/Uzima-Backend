@@ -17,9 +17,12 @@ describe('FailedRewardJobService', () => {
     userId: 'user-123',
     xlmAmount: 100,
     taskCompletionId: 'completion-123',
-    errorMessage: 'Test error',
+    errorMessage: 'Validation failed for patient@example.com token=secret',
+    errorCode: undefined,
+    failureCategory: 'unknown',
     jobId: 'job-123',
     attemptsMade: 3,
+    maxAttempts: 3,
     jobType: 'reward',
     jobData: {},
     failedAt: new Date(),
@@ -53,7 +56,9 @@ describe('FailedRewardJobService', () => {
     }).compile();
 
     service = module.get<FailedRewardJobService>(FailedRewardJobService);
-    failedRewardJobRepository = module.get<Repository<FailedRewardJob>>(getRepositoryToken(FailedRewardJob));
+    failedRewardJobRepository = module.get<Repository<FailedRewardJob>>(
+      getRepositoryToken(FailedRewardJob)
+    );
     deadLetterProcessor = module.get<DeadLetterProcessor>(DeadLetterProcessor);
   });
 
@@ -72,6 +77,12 @@ describe('FailedRewardJobService', () => {
       expect(result.total).toBe(1);
       expect(result.totalPages).toBe(1);
       expect(failedRewardJobRepository.findAndCount).toHaveBeenCalled();
+      expect(result.data[0]).toMatchObject({
+        errorMessage: 'Job failed because the request was rejected as invalid.',
+        failureCategory: 'validation',
+        maxAttempts: 3,
+      });
+      expect(JSON.stringify(result.data[0])).not.toMatch(/patient@example|secret/);
     });
   });
 
@@ -88,9 +99,7 @@ describe('FailedRewardJobService', () => {
     it('should throw NotFoundException if job not found', async () => {
       mockRepository.findOne.mockResolvedValueOnce(null);
 
-      await expect(service.replayFailedJob('non-existent-id')).rejects.toThrow(
-        NotFoundException,
-      );
+      await expect(service.replayFailedJob('non-existent-id')).rejects.toThrow(NotFoundException);
     });
   });
 
@@ -107,9 +116,7 @@ describe('FailedRewardJobService', () => {
     it('should throw NotFoundException if job not found', async () => {
       mockRepository.findOne.mockResolvedValueOnce(null);
 
-      await expect(service.retryFailedJob('non-existent-id')).rejects.toThrow(
-        NotFoundException,
-      );
+      await expect(service.retryFailedJob('non-existent-id')).rejects.toThrow(NotFoundException);
     });
   });
 });
