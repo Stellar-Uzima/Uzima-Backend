@@ -41,9 +41,7 @@ describe('DeferredTaskQueue', () => {
   it('dead-letters a job once every attempt is spent', async () => {
     const { sleep, delays } = makeSleep();
     const queue = new DeferredTaskQueue({ maxAttempts: 3, baseBackoffMs: 50, sleep });
-    const task = jest
-      .fn()
-      .mockRejectedValue(new Error('connect ECONNREFUSED 127.0.0.1:6379'));
+    const task = jest.fn().mockRejectedValue(new Error('connect ECONNREFUSED 127.0.0.1:6379'));
 
     queue.enqueue('job-3', task);
     await queue.drain();
@@ -57,7 +55,8 @@ describe('DeferredTaskQueue', () => {
       attempts: 3,
       maxAttempts: 3,
       failureCategory: 'network',
-      lastError: 'connect ECONNREFUSED 127.0.0.1:6379',
+      errorCode: 'ECONNREFUSED',
+      lastError: 'Job failed because a dependency was unreachable.',
     });
     expect(job?.finishedAt).toEqual(expect.any(Number));
     expect(job?.nextRetryAt).toBeUndefined();
@@ -91,6 +90,33 @@ describe('DeferredTaskQueue', () => {
     expect(queue.getDeadLetters()).toHaveLength(1);
   });
 
+  it('uses a per-queue fixed backoff override', async () => {
+    const { sleep, delays } = makeSleep();
+    const queue = new DeferredTaskQueue({
+      retryPolicy: {
+        maxAttempts: 3,
+        strategy: 'fixed',
+        baseDelayMs: 125,
+        maxDelayMs: 500,
+      },
+      sleep,
+    });
+    const task = jest
+      .fn()
+      .mockRejectedValueOnce(new Error('temporary'))
+      .mockRejectedValueOnce(new Error('temporary'))
+      .mockResolvedValue(undefined);
+
+    queue.enqueue('fixed-backoff', task);
+    await queue.drain();
+
+    expect(delays).toEqual([125, 125]);
+    expect(queue.getStatus('fixed-backoff')).toMatchObject({
+      status: 'completed',
+      attempts: 3,
+    });
+  });
+
   it('dead-letters only the jobs that exhausted their attempts', async () => {
     const { sleep } = makeSleep();
     const queue = new DeferredTaskQueue({ maxAttempts: 2, sleep });
@@ -104,7 +130,7 @@ describe('DeferredTaskQueue', () => {
       queue
         .listAll()
         .map((entry) => entry.id)
-        .sort(),
+        .sort()
     ).toEqual(['bad', 'ok']);
   });
 

@@ -29,6 +29,7 @@ import { RewardsScheduler } from '@/rewards/rewards.scheduler';
 import { ReportsModule } from '@modules/reports/reports.module';
 import { ReferralModule } from '@/referral/referral.module';
 import { ReferralRiskReviewController } from './referral-risk-review.controller';
+import { QueueDeadLetterController } from './queue-dead-letter.controller';
 
 import { StreaksModule } from '@/streaks/streaks.module';
 
@@ -52,6 +53,7 @@ import { StreaksModule } from '@/streaks/streaks.module';
     FailedRewardJobController,
     UserDirectoryController,
     ReferralRiskReviewController,
+    QueueDeadLetterController,
   ],
   providers: [
     AdminService,
