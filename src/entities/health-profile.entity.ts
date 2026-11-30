@@ -11,7 +11,13 @@ import {
 import * as crypto from 'crypto';
 import { User } from './user.entity';
 
-const AES_KEY = process.env.AES_KEY || '32charslongsecretkeymustbesecure!'; // 32 chars for AES-256
+const rawKey = process.env.AES_KEY;
+if (!rawKey || Buffer.byteLength(rawKey, 'utf8') !== 32) {
+  throw new Error(
+    'FATAL: AES_KEY environment variable is required and must be exactly 32 bytes (AES-256).',
+  );
+}
+const AES_KEY = rawKey;
 const IV_LENGTH = 16;
 
 function encrypt(text: string): string | null {
