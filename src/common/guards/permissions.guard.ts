@@ -23,6 +23,22 @@ import { Permission } from '@modules/auth/enums/permission.enum';
 export class PermissionsGuard implements CanActivate {
   constructor(private reflector: Reflector) {}
 
+  /**
+   * Determines whether the current request is permitted to proceed.
+   *
+   * Reads the {@link Permission} values required by the target route handler
+   * (and its controller) from NestJS metadata.  If no permissions are
+   * required, the request is allowed through.  Otherwise, every required
+   * permission must be present in `request.user.permissions`; a missing
+   * permission throws a {@link ForbiddenException}.
+   *
+   * @param context - The execution context for the current request, used to
+   *   read route metadata and the HTTP request object.
+   * @returns `true` when the authenticated user holds all required
+   *   permissions, or when the route has no permission requirements.
+   * @throws {ForbiddenException} When the user is authenticated but lacks one
+   *   or more of the required permissions.
+   */
   canActivate(context: ExecutionContext): boolean {
     const requiredPermissions = this.reflector.getAllAndOverride<Permission[]>(
       PERMISSIONS_KEY,
