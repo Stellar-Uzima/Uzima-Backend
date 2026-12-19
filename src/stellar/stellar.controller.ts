@@ -61,6 +61,7 @@ export class StellarController {
   }
 
   @Delete(':id')
+  @ApiOperation({ summary: 'Delete a Stellar entry' })
   remove(@Param('id') id: string) {
     return this.stellarService.remove(+id);
   }
