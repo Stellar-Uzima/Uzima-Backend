@@ -311,69 +311,94 @@ export class UsersController {
     return this.usersService.changeUserStatus(id, statusChangeDto, changedBy, ipAddress, userAgent);
   }
 
-  @Get(':id/status-history')
-  @UseGuards(RolesGuard)
-  @Roles(Role.ADMIN, Role.SUPPORT)
-  @ApiOperation({ 
-    summary: '[ADMIN/SUPPORT] Get user status change history',
-    description: 'Returns paginated audit log of user status changes'
-  })
-  @ApiParam({ name: 'id', description: 'User UUID' })
-  @ApiResponse({ status: 200, description: 'Status history retrieved successfully' })
-  @ApiResponse({ status: 403, description: 'Forbidden: requires ADMIN or SUPPORT role' })
-  @ApiResponse({ status: 404, description: 'User not found' })
-  async getUserStatusHistory(
-    @Param('id') id: string,
-    @Query('page') page: number = 1,
-    @Query('limit') limit: number = 20,
-  ): Promise<any> {
-    return this.usersService.getUserStatusHistory(id, page, limit);
-  }
+@Get(':id/status-history')
+@UseGuards(RolesGuard)
+@Roles(Role.ADMIN, Role.SUPPORT)
+@ApiOperation({
+  summary: '[ADMIN/SUPPORT] Get user status change history',
+  description: 'Returns paginated audit log of user status changes',
+})
+@ApiParam({ name: 'id', description: 'User UUID' })
+@ApiResponse({
+  status: 200,
+  description: 'Status history retrieved successfully',
+})
+@ApiResponse({
+  status: 403,
+  description: 'Forbidden: requires ADMIN or SUPPORT role',
+})
+@ApiResponse({ status: 404, description: 'User not found' })
+async getUserStatusHistory(
+  @Param('id') id: string,
+  @Query('page') page: number = 1,
+  @Query('limit') limit: number = 20,
+): Promise<any> {
+  return this.usersService.getUserStatusHistory(id, page, limit);
+}
 
-  @Post('data-export')
-  @HttpCode(HttpStatus.ACCEPTED)
-  @ApiOperation({
-    summary: 'Request a GDPR/data export for the authenticated user',
-    description:
-      'Queues a personal data export. Exports are authorized only for the ' +
-      'requesting user, admin accounts, or service accounts with the exports:read scope.',
-  })
-  @ApiResponse({ status: 202, description: 'Export job queued' })
-  @ApiResponse({ status: 403, description: 'Not authorized to request export' })
-  async requestDataExport(@Req() req: AuthenticatedRequest) {
-    const userId = this.extractUserId(req);
-    await this.queueService.addJob(
-      DATA_PROCESSING_QUEUE,
-      DATA_EXPORT_JOB,
-      { userId },
-      { maxRetries: 3 }
+@Post('data-export')
+@HttpCode(HttpStatus.ACCEPTED)
+@ApiOperation({
+  summary: 'Request a GDPR/data export for the authenticated user',
+  description:
+    'Queues a personal data export. Exports are authorized only for the ' +
+    'requesting user, admin accounts, or service accounts with the exports:read scope.',
+})
+@ApiResponse({ status: 202, description: 'Export job queued' })
+@ApiResponse({
+  status: 403,
+  description: 'Not authorized to request export',
+})
+async requestDataExport(@Req() req: AuthenticatedRequest) {
+  const userId = this.extractUserId(req);
+  const requester = this.buildDataExportRequester(req, userId);
+
+  await this.queueService.addJob(
+    DATA_PROCESSING_QUEUE,
+    DATA_EXPORT_JOB,
+    { userId },
+    { maxRetries: 3 },
+  );
+
+  return this.dataExportService.queueExport(userId, requester);
+}
+
+private buildDataExportRequester(
+  req: AuthenticatedRequest,
+  userId: string,
+): DataExportRequester {
+  const apiKey = req.apiKey;
+
+  return {
+    kind: apiKey ? 'service' : 'user',
+    userId,
+    role: req.user?.role as Role | undefined,
+    scopes: apiKey?.scopes as string[] | undefined,
+    ipAddress: this.extractIpAddress(req),
+    userAgent: req.headers?.['user-agent'] as string | undefined,
+    requestId: req.headers?.['x-request-id'] as string | undefined,
+  };
+}
+
+private extractUserId(req: AuthenticatedRequest): string {
+  const userId = req.user?.id ?? req.user?.sub ?? req.user?.userId;
+
+  if (!userId) {
+    throw new ForbiddenException(
+      'Authenticated user context is missing',
     );
-    const ipAddress = this.extractIpAddress(req);
-    const userAgent = req.headers?.['user-agent'] as string | undefined;
-    const requestId = req.headers?.['x-request-id'] as string | undefined;
-
-    const requester: DataExportRequester = {
-      kind: (req as any).apiKey ? 'service' : 'user',
-      userId,
-      role: req.user?.role as Role | undefined,
-      scopes: (req as any).apiKey?.scopes as string[] | undefined,
-      ipAddress,
-      userAgent,
-      requestId,
-    };
-
-    return this.dataExportService.queueExport(userId, requester);
   }
 
-  private extractUserId(req: AuthenticatedRequest): string {
-    const userId = req.user?.id ?? req.user?.sub ?? req.user?.userId;
-    if (!userId) {
-      throw new ForbiddenException('Authenticated user context is missing');
-    }
-    return userId;
-  }
+  return userId;
+}
 
-  private extractIpAddress(req: AuthenticatedRequest): string | undefined {
-    return req.ip || req.headers?.['x-forwarded-for']?.toString()?.split(',')[0]?.trim();
-  }
+private extractIpAddress(
+  req: AuthenticatedRequest,
+): string | undefined {
+  const forwardedFor = req.headers?.['x-forwarded-for'];
+
+  return (
+    req.ip ||
+    forwardedFor?.toString().split(',')[0].trim()
+  );
 }
