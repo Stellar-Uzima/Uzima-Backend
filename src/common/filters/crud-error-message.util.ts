@@ -4,16 +4,6 @@
  * never leaking stack traces or internal implementation details.
  */
 
-/**
- * Builds a standardized, human-readable error message for CRUD filter and exception responses.
- *
- * @param params - Contextual details (such as operation, resource, or underlying error) used to format the message.
- * @returns The formatted CRUD error message string.
- */
-export function buildCrudErrorMessage(...) {
-  // ...
-}
-
 export type CrudErrorKind = 'validation' | 'business_rule' | 'not_found' | 'unknown';
 
 export interface CrudErrorMessage {
@@ -21,10 +11,18 @@ export interface CrudErrorMessage {
   message: string;
 }
 
+/**
+ * Builds a standardized, human-readable error message for CRUD filter and exception responses.
+ *
+ * @param action - The CRUD action being attempted ('create' | 'update' | 'delete').
+ * @param kind - The category of failure (validation, business rule, not found, or unknown).
+ * @param detail - Optional subject of the action; falls back to a generic phrase when missing.
+ * @returns The formatted CRUD error message with its error kind.
+ */
 export function buildCrudErrorMessage(
   action: 'create' | 'update' | 'delete',
   kind: CrudErrorKind,
-  detail?: string,
+  detail?: string
 ): CrudErrorMessage {
   const subject = detail?.trim() || 'the requested item';
 
