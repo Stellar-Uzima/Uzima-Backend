@@ -53,6 +53,20 @@ export class CacheInterceptor implements NestInterceptor {
 
   /**
    * Intercepts incoming requests and applies caching policies.
+   *
+   * If the handler has `@CacheInvalidate` patterns, the handler runs first and the matching
+   * cache keys are cleared after it succeeds, whatever the HTTP method. Otherwise, a GET request
+   * whose handler has `@Cache` metadata is answered from the cache when possible; on a miss the
+   * handler runs and its response is cached, and if the handler fails, stale cached data is
+   * returned when available. Any other request passes straight through to the handler.
+   *
+   * @param context - The current execution context, used to read the HTTP request and the
+   *   handler's cache metadata.
+   * @param next - The call handler that invokes the route handler.
+   * @returns An Observable of the response: the cached value on a cache hit, otherwise the
+   *   route handler's response (or stale cached data if the handler fails).
+   * @throws Does not throw synchronously; when the handler fails and no stale cached data
+   *   exists, the handler's error is propagated through the returned Observable.
    */
   intercept(
     context: ExecutionContext,
