@@ -186,30 +186,58 @@ export class UxHealthMonitorService {
       }
     }
 
-    // Resolve flags whose metric recovered.
-    const firing = new Set(flags.map((f) => f.metric));
+    
+    // Resolve flags whose metrics have recovered.
+    const firingMetrics = new Set(
+      flags.map((flag) => flag.metric),
+    );
+
+    const unresolvedFlags: typeof active = [];
+
     for (const flag of active) {
-      if (!firing.has(flag.metric)) {
-        await this.eventRepo.update(flag.eventId, {
-          status: DegradationStatus.RESOLVED,
-          resolvedAt: now,
-        });
-        this.logger.log(`UX degradation resolved: ${method} ${route} — ${flag.metric}`);
-        active.splice(active.indexOf(flag), 1);
+      if (firingMetrics.has(flag.metric)) {
+        unresolvedFlags.push(flag);
+        continue;
       }
+
+      await this.eventRepo.update(flag.eventId, {
+        status: DegradationStatus.RESOLVED,
+        resolvedAt: now,
+      });
+
+      this.logger.log(
+        `UX degradation resolved: ${method} ${route} — ${flag.metric}`,
+      );
     }
 
-    this.activeFlags.set(key, active);
+    this.activeFlags.set(key, unresolvedFlags);
   }
 
+  /**
+   * Generates a normalized key for an HTTP method and route.
+   */
   private key(method: string, route: string): string {
     return `${method} ${route}`.toUpperCase();
   }
 
+  /**
+   * Calculates the requested percentile from a collection of values.
+   */
   private percentile(sortedSource: number[], p: number): number {
-    if (sortedSource.length === 0) return 0;
+    if (sortedSource.length === 0) {
+      return 0;
+    }
+
     const sorted = [...sortedSource].sort((a, b) => a - b);
+
     const index = Math.ceil(p * sorted.length) - 1;
-    return sorted[Math.max(0, Math.min(sorted.length - 1, index))];
+
+    const boundedIndex = Math.max(
+      0,
+      Math.min(sorted.length - 1, index),
+    );
+
+    return sorted[boundedIndex];
   }
+
 }
