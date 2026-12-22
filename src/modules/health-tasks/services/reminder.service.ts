@@ -150,7 +150,7 @@ export class ReminderService {
    * const result = await service.backfillMissedReminders(
    *   new Date(Date.now() - 6 * 60 * 60 * 1000),
    * );
-   * console.log(`Backfilled ${result.processed} of ${result.total} missed reminders`);
+   * // result.processed of result.total missed reminders were sent
    */
   async backfillMissedReminders(
     since?: Date,
