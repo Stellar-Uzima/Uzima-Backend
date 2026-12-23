@@ -34,8 +34,7 @@ describe('ActivityTrackerInterceptor', () => {
   // The tracking is deliberately fire-and-forget: intercept() returns the handler
   // observable without waiting for Redis or the database. Let the queued microtasks
   // and the resolved Redis promises run before asserting on them.
-  const flushTracking = () =>
-    new Promise<void>((resolve) => setImmediate(resolve));
+  const flushTracking = () => new Promise<void>((resolve) => setImmediate(resolve));
 
   beforeEach(() => {
     jest.clearAllMocks();
@@ -44,10 +43,7 @@ describe('ActivityTrackerInterceptor', () => {
     redisMock.exists.mockResolvedValue(0);
     redisMock.setex.mockResolvedValue('OK');
 
-    interceptor = new ActivityTrackerInterceptor(
-      configService as any,
-      usersService as any,
-    );
+    interceptor = new ActivityTrackerInterceptor(configService as any, usersService as any);
   });
 
   afterEach(() => {
@@ -78,11 +74,7 @@ describe('ActivityTrackerInterceptor', () => {
       await flushTracking();
 
       expect(redisMock.exists).toHaveBeenCalledWith('activity:user-1');
-      expect(redisMock.setex).toHaveBeenCalledWith(
-        'activity:user-1',
-        300,
-        'active',
-      );
+      expect(redisMock.setex).toHaveBeenCalledWith('activity:user-1', 300, 'active');
       expect(usersService.updateLastActiveAt).toHaveBeenCalledWith('user-1');
     });
 
@@ -93,16 +85,12 @@ describe('ActivityTrackerInterceptor', () => {
         handle: () => throwError(() => new Error('handler boom')),
       };
 
-      await expect(
-        firstValueFrom(interceptor.intercept(context, next)),
-      ).rejects.toThrow('handler boom');
+      await expect(firstValueFrom(interceptor.intercept(context, next))).rejects.toThrow(
+        'handler boom'
+      );
       await flushTracking();
 
-      expect(redisMock.setex).toHaveBeenCalledWith(
-        'activity:user-2',
-        300,
-        'active',
-      );
+      expect(redisMock.setex).toHaveBeenCalledWith('activity:user-2', 300, 'active');
       expect(usersService.updateLastActiveAt).toHaveBeenCalledWith('user-2');
     });
   });
@@ -127,9 +115,7 @@ describe('ActivityTrackerInterceptor', () => {
       const context = createContext(undefined);
       const next = createCallHandler();
 
-      const result = await firstValueFrom(
-        interceptor.intercept(context, next),
-      );
+      const result = await firstValueFrom(interceptor.intercept(context, next));
       await flushTracking();
 
       expect(result).toEqual({ ok: true });
@@ -152,56 +138,38 @@ describe('ActivityTrackerInterceptor', () => {
 
   describe('intercept - edge and error paths', () => {
     it('logs and swallows a redis failure so the request still succeeds', async () => {
-      const errorSpy = jest
-        .spyOn(Logger.prototype, 'error')
-        .mockImplementation(() => undefined);
+      const errorSpy = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
       redisMock.exists.mockRejectedValue(new Error('redis down'));
       const context = createContext({ id: 'user-3' });
       const next = createCallHandler({ ok: 'still-delivered' });
 
-      const result = await firstValueFrom(
-        interceptor.intercept(context, next),
-      );
+      const result = await firstValueFrom(interceptor.intercept(context, next));
       await flushTracking();
 
       expect(result).toEqual({ ok: 'still-delivered' });
       expect(errorSpy).toHaveBeenCalledWith(
-        expect.stringContaining('Failed to track activity for user user-3'),
+        expect.stringContaining('Failed to track activity for user user-3')
       );
-      expect(errorSpy).toHaveBeenCalledWith(
-        expect.stringContaining('redis down'),
-      );
+      expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('redis down'));
       expect(usersService.updateLastActiveAt).not.toHaveBeenCalled();
     });
 
     it('logs a database failure from updateLastActiveAt without failing the request', async () => {
-      const errorSpy = jest
-        .spyOn(Logger.prototype, 'error')
-        .mockImplementation(() => undefined);
+      const errorSpy = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
       redisMock.exists.mockResolvedValue(0);
-      usersService.updateLastActiveAt.mockRejectedValue(
-        new Error('db unreachable'),
-      );
+      usersService.updateLastActiveAt.mockRejectedValue(new Error('db unreachable'));
       const context = createContext({ id: 'user-4' });
       const next = createCallHandler({ ok: 'delivered' });
 
-      const result = await firstValueFrom(
-        interceptor.intercept(context, next),
-      );
+      const result = await firstValueFrom(interceptor.intercept(context, next));
       await flushTracking();
 
       expect(result).toEqual({ ok: 'delivered' });
-      expect(redisMock.setex).toHaveBeenCalledWith(
-        'activity:user-4',
-        300,
-        'active',
-      );
+      expect(redisMock.setex).toHaveBeenCalledWith('activity:user-4', 300, 'active');
       expect(errorSpy).toHaveBeenCalledWith(
-        expect.stringContaining('Failed to track activity for user user-4'),
+        expect.stringContaining('Failed to track activity for user user-4')
       );
-      expect(errorSpy).toHaveBeenCalledWith(
-        expect.stringContaining('db unreachable'),
-      );
+      expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('db unreachable'));
     });
   });
 });
