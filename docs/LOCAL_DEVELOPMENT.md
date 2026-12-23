@@ -55,7 +55,9 @@ CORS_ORIGINS=http://localhost:3000
 ```
 
 Generate a different local value for each of `JWT_SECRET`, `JWT_REFRESH_SECRET`
-and `SECRETS_VAULT_KEY`, then put them in `.env`:
+and `SECRETS_VAULT_KEY`, then put them in `.env`. `AES_KEY` is also required
+and must be exactly 32 bytes for AES-256; the application aborts at startup when
+it is missing or has a different length:
 
 ```sh
 node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"

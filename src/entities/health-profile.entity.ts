@@ -11,13 +11,25 @@ import {
 import * as crypto from 'crypto';
 import { User } from './user.entity';
 
-const AES_KEY = process.env.AES_KEY || '32charslongsecretkeymustbesecure!'; // 32 chars for AES-256
+const AES_KEY_BYTES = 32;
 const IV_LENGTH = 16;
+
+function loadAesKey(): string {
+  const rawKey = process.env.AES_KEY;
+  if (!rawKey || Buffer.byteLength(rawKey, 'utf8') !== AES_KEY_BYTES) {
+    throw new Error(
+      'FATAL SECURITY CONFIGURATION: AES_KEY environment variable is required and must be exactly 32 bytes (AES-256).'
+    );
+  }
+  return rawKey;
+}
+
+const AES_KEY = loadAesKey();
 
 function encrypt(text: string): string | null {
   if (!text) return null;
   const iv = crypto.randomBytes(IV_LENGTH);
-  const cipher = crypto.createCipheriv('aes-256-cbc', Buffer.from(AES_KEY), iv);
+  const cipher = crypto.createCipheriv('aes-256-cbc', Buffer.from(AES_KEY, 'utf8'), iv);
   let encrypted = cipher.update(text);
   encrypted = Buffer.concat([encrypted, cipher.final()]);
   return iv.toString('hex') + ':' + encrypted.toString('hex');

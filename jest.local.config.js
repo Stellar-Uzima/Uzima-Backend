@@ -11,7 +11,7 @@ module.exports = {
   roots: ['<rootDir>'],
   // Do NOT run global test setup (avoids DB initialization)
   setupFilesAfterEnv: [],
-  setupFiles: [],
+  setupFiles: ['<rootDir>/../test/jest.env.ts'],
   testTimeout: 30000,
   globals: {
     'ts-jest': {
