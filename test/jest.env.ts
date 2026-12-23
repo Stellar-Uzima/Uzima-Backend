@@ -34,6 +34,9 @@ process.env.TEST_DB_LOGGING = process.env.TEST_DB_LOGGING || 'false';
 // Redis configuration for tests
 process.env.REDIS_URL = process.env.REDIS_URL || 'redis://localhost:6379/1';
 
+// Health profile AES key (32 bytes, test-only value)
+process.env.AES_KEY = process.env.AES_KEY || '0123456789abcdef0123456789abcdef';
+
 // JWT configuration
 process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-jwt-secret-key';
 process.env.JWT_EXPIRY = process.env.JWT_EXPIRY || '1h';

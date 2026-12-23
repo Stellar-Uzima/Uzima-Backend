@@ -16,6 +16,7 @@ module.exports = {
     '<rootDir>/auth/auth.service.spec.ts',
     '<rootDir>/modules/auth/auth.service.spec.ts',
   ],
+  setupFiles: ['<rootDir>/../test/jest.env.ts'],
   transform: {
     '^.+\\.(t|j)s$': 'ts-jest',
   },
