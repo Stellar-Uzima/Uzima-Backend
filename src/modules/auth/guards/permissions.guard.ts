@@ -22,9 +22,7 @@ import { Permission } from '../enums/permission.enum';
  */
 @Injectable()
 export class PermissionsGuard implements CanActivate {
-  constructor(
-    private readonly reflector: Reflector,
-  ) {}
+  constructor(private readonly reflector: Reflector) {}
 
   /**
    * Determines whether the authenticated user has all required permissions.
@@ -32,34 +30,26 @@ export class PermissionsGuard implements CanActivate {
   canActivate(context: ExecutionContext): boolean {
     const requiredPermissions = this.reflector.getAllAndOverride<
       Permission[]
-    >(PERMISSIONS_KEY, [
-      context.getHandler(),
-      context.getClass(),
-    ]);
+    >(PERMISSIONS_KEY, [context.getHandler(), context.getClass()]);
 
-    // Allow access when no permissions are required.
     if (!requiredPermissions?.length) {
       return true;
     }
 
-    const request = context.switchToHttp().getRequest<{
+    const { user } = context.switchToHttp().getRequest<{
       user?: {
         permissions?: Permission[];
       };
     }>();
 
-    const user = request.user;
-
-    // Deny access when the authenticated user is unavailable.
     if (!user) {
       return false;
     }
 
     const userPermissions = user.permissions ?? [];
 
-    // Verify that the user possesses every required permission.
-    const hasAllPermissions = requiredPermissions.every(
-      (permission) => userPermissions.includes(permission),
+    const hasAllPermissions = requiredPermissions.every((permission) =>
+      userPermissions.includes(permission),
     );
 
     if (!hasAllPermissions) {
