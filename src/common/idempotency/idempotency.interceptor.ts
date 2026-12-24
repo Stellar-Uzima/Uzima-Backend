@@ -28,6 +28,20 @@ function stableStringify(value: unknown): string {
 export class IdempotencyInterceptor implements NestInterceptor {
   constructor(private readonly idempotencyService: IdempotencyService) {}
 
+  /**
+   * Replays the stored response for a repeated write request that carries the same
+   * `Idempotency-Key` header, and stores the response of a new one for 24 hours.
+   * Requests without a key, and methods other than POST, PUT, PATCH and DELETE,
+   * pass straight through.
+   *
+   * @param context - Execution context giving access to the HTTP request, response
+   *   and route handler.
+   * @param next - Handler that runs the route when there is nothing to replay.
+   * @returns A promise of an observable emitting the stored response body or the
+   *   route handler's result.
+   * @throws {ConflictException} If an unexpired key is reused with a different
+   *   method, path, query or body.
+   */
   async intercept(context: ExecutionContext, next: CallHandler): Promise<Observable<any>> {
     const request = context.switchToHttp().getRequest();
     const response = context.switchToHttp().getResponse();
