@@ -1,10 +1,11 @@
 import {
+  calculateRetryDelay,
   DEFAULT_BACKOFF_MS,
   DEFAULT_JOB_ATTEMPTS,
+  RetryPolicy,
   FailureCategory,
-  MAX_BACKOFF_MS,
-  classifyFailure,
-  computeBackoffDelay,
+  buildSafeErrorContext,
+  resolveRetryPolicy,
 } from './queue-policy';
 
 /**
@@ -19,6 +20,7 @@ export interface QueuedJob {
   maxAttempts: number;
   /** Message from the most recent failed attempt, if any. */
   lastError?: string;
+  errorCode?: string;
   /** Classification of {@link lastError}, so dead letters can be grouped by cause. */
   failureCategory?: FailureCategory;
   /** Epoch ms of the scheduled next attempt while the job is backing off. */
@@ -34,6 +36,8 @@ export interface DeferredTaskQueueOptions {
   baseBackoffMs?: number;
   /** Upper bound for a single backoff delay, in ms. */
   maxBackoffMs?: number;
+  /** Full per-queue override of the shared retry and backoff defaults. */
+  retryPolicy?: Partial<RetryPolicy>;
   /**
    * Injectable sleeper. Tests pass a recorder so the retry schedule can be
    * asserted without actually waiting; production uses `setTimeout`.
@@ -52,15 +56,16 @@ export class DeferredTaskQueue {
   private readonly jobs = new Map<string, QueuedJob>();
   private readonly deadLetters = new Map<string, QueuedJob>();
   private readonly inFlight = new Set<Promise<void>>();
-  private readonly maxAttempts: number;
-  private readonly baseBackoffMs: number;
-  private readonly maxBackoffMs: number;
+  private readonly retryPolicy: RetryPolicy;
   private readonly sleep: (ms: number) => Promise<void>;
 
   constructor(options: DeferredTaskQueueOptions = {}) {
-    this.maxAttempts = options.maxAttempts ?? DEFAULT_JOB_ATTEMPTS;
-    this.baseBackoffMs = options.baseBackoffMs ?? DEFAULT_BACKOFF_MS;
-    this.maxBackoffMs = options.maxBackoffMs ?? MAX_BACKOFF_MS;
+    this.retryPolicy = resolveRetryPolicy({
+      ...options.retryPolicy,
+      maxAttempts: options.maxAttempts ?? options.retryPolicy?.maxAttempts ?? DEFAULT_JOB_ATTEMPTS,
+      baseDelayMs: options.baseBackoffMs ?? options.retryPolicy?.baseDelayMs ?? DEFAULT_BACKOFF_MS,
+      maxDelayMs: options.maxBackoffMs ?? options.retryPolicy?.maxDelayMs,
+    });
     this.sleep = options.sleep ?? defaultSleep;
   }
 
@@ -69,7 +74,7 @@ export class DeferredTaskQueue {
       id,
       attempts: 0,
       status: 'pending',
-      maxAttempts: this.maxAttempts,
+      maxAttempts: this.retryPolicy.maxAttempts,
     };
     this.jobs.set(id, job);
 
@@ -91,8 +96,10 @@ export class DeferredTaskQueue {
         return;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        job.lastError = message;
-        job.failureCategory = classifyFailure(message);
+        const errorContext = buildSafeErrorContext(message);
+        job.lastError = errorContext.message;
+        job.errorCode = errorContext.errorCode;
+        job.failureCategory = errorContext.failureCategory;
 
         if (job.attempts >= job.maxAttempts) {
           job.status = 'dead-letter';
@@ -102,11 +109,7 @@ export class DeferredTaskQueue {
           return;
         }
 
-        const delay = computeBackoffDelay(
-          job.attempts,
-          this.baseBackoffMs,
-          this.maxBackoffMs,
-        );
+        const delay = calculateRetryDelay(job.attempts, this.retryPolicy);
         job.nextRetryAt = Date.now() + delay;
         await this.sleep(delay);
       }

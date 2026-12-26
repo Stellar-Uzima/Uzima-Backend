@@ -24,9 +24,9 @@ Alerts that indicate queue trouble:
 - `HighQueueBacklog` — waiting jobs > 100 for 5 minutes.
 - `ApplicationHealthCheckFailed` — `/health/queue` reports the queue indicator
   down (Redis unreachable).
-- Dead-letter queue growth (reward jobs land there after exhausting retries —
-  see `src/rewards/queues/dead-letter.processor.ts` and
-  `GET /api/v1/admin/rewards/failed-jobs`).
+- Dead-letter queue growth (reward jobs are persisted for replay through
+  `GET /api/v1/admin/rewards/failed-jobs`; other exhausted jobs are retained
+  for review through `GET /api/v1/admin/queues/dead-letters`).
 - Support reports: missing notifications, tasks not verified, exports never
   arriving.
 
@@ -75,17 +75,33 @@ All queues are registered with one policy, defined in
 
 | Setting          | Value                          | Applied in                            |
 | ---------------- | ------------------------------ | ------------------------------------- |
-| Attempts per job | `DEFAULT_JOB_ATTEMPTS` (3)     | `queue.module.ts` default job options |
-| Backoff          | exponential                    | `backoff: { type: 'exponential' }`    |
-| Base delay       | `DEFAULT_BACKOFF_MS` (1000 ms) | same                                  |
-| Delay ceiling    | `MAX_BACKOFF_MS` (60 s)        | `computeBackoffDelay`                 |
+| Attempts per job | `DEFAULT_JOB_ATTEMPTS` (3, including the initial attempt) | `queue.module.ts` default job options |
+| Backoff          | exponential                    | shared custom Bull strategy           |
+| Base delay       | `DEFAULT_BACKOFF_MS` (1000 ms) | shared retry policy                   |
+| Delay ceiling    | `MAX_BACKOFF_MS` (60 s)        | shared retry policy                   |
 
 The delay before retry _n_ is `base * 2^(n-1)` clamped to the ceiling, so the
-first retry waits 1 s, the second 2 s, the third 4 s, and so on. `QueueService.addJob`
-takes `maxRetries` and `backoffMs` per call, so a single job type can opt into a
-different budget without changing the global defaults.
+first retry waits 1 s, the second 2 s, the third 4 s, and so on. Jobs can
+override `retryPolicy` with `maxAttempts`, `strategy` (`fixed` or
+`exponential`), `baseDelayMs`, `maxDelayMs`, and optional `jitterRatio`.
+`maxRetries` remains a compatibility alias for total attempts (including the
+initial attempt); `backoffMs` remains a compatibility alias for the base delay.
 
-### 2.2 Failure classification
+### 2.2 Terminal failures and failure classification
+
+The shared queue service moves exhausted jobs from non-reward work queues to
+`background-dead-letter-queue`. It adds a deterministic DLQ job ID before
+removing the source job, so a repeated failure notification cannot create
+duplicate records; if the DLQ write fails, the original failed job remains for
+the reaper to retry. Reward jobs use their separate persisted and replayable
+dead-letter workflow. The DLQ review route requires an authenticated `ADMIN`
+role.
+
+Dead-letter records contain only the original queue/job identifiers, bounded
+attempt counts, timestamps, failure category, a safe generic message, and an
+allow-listed error code. Raw job payloads and stack traces are not copied into
+generic dead letters. Reward payload data is retained separately for replay,
+but failure messages exposed to operators are sanitized.
 
 Every failure message is classified into one category by `classifyFailure()` in
 `src/queue/queue-policy.ts`:
@@ -97,7 +113,7 @@ Every failure message is classified into one category by `classifyFailure()` in
 | `rate-limit` | `rate limit`, `too many requests`, `429`                  | Provider quota; lower concurrency or back off                                   |
 | `validation` | `validation`, `invalid`, `400`                            | Payload shape after a schema change                                             |
 | `contract`   | `soroban`, `contract`, `stellar`, `insufficient`, `tx_`   | Stellar/Soroban call or wallet balance                                          |
-| `unknown`    | anything else                                             | Read the stack trace                                                            |
+| `unknown`    | anything else                                             | Inspect the sanitized category and job identifiers; raw stack traces are not exposed |
 
 For a queue-wide view without a `redis-cli` session:
 
@@ -105,7 +121,7 @@ For a queue-wide view without a `redis-cli` session:
 const report = await queueService.getFailureReport('notification-queue');
 // { total, exhausted, retrying, byCategory: { timeout, network, ... },
 //   records: [{ id, name, failedReason, failureCategory, attemptsMade,
-//               maxAttempts, exhausted, failedAt, stacktrace }] }
+//               maxAttempts, exhausted, failedAt, errorCode }] }
 ```
 
 `exhausted` counts jobs that have spent their attempt budget and will not be

@@ -23,11 +23,20 @@ export class FailedRewardJob {
   @Column({ type: 'text' })
   errorMessage: string;
 
+  @Column({ type: 'varchar', length: 64, nullable: true })
+  errorCode?: string;
+
+  @Column({ type: 'varchar', length: 32, default: 'unknown' })
+  failureCategory: string;
+
   @Column({ type: 'varchar', length: 255, nullable: true })
   jobId?: string;
 
   @Column({ type: 'int', default: 0 })
   attemptsMade: number;
+
+  @Column({ type: 'int', default: 3 })
+  maxAttempts: number;
 
   @Column({ type: 'varchar', length: 50, default: 'reward-distribution' })
   jobType: string;

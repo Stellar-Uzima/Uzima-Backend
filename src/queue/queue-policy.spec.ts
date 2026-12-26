@@ -2,11 +2,14 @@ import {
   DEFAULT_BACKOFF_MS,
   DEFAULT_JOB_ATTEMPTS,
   MAX_BACKOFF_MS,
+  buildSafeErrorContext,
+  calculateRetryDelay,
   buildDeadLetterRecord,
   classifyFailure,
   computeBackoffDelay,
   emptyFailureCategoryCounts,
   isRetryExhausted,
+  resolveRetryPolicy,
 } from './queue-policy';
 
 describe('queue-policy', () => {
@@ -38,6 +41,38 @@ describe('queue-policy', () => {
       expect(computeBackoffDelay(1, 0)).toBe(DEFAULT_BACKOFF_MS);
       expect(computeBackoffDelay(1, Number.NaN)).toBe(DEFAULT_BACKOFF_MS);
       expect(computeBackoffDelay(1, -100)).toBe(DEFAULT_BACKOFF_MS);
+    });
+  });
+
+  describe('calculateRetryDelay', () => {
+    it('supports fixed and capped exponential schedules', () => {
+      const fixed = resolveRetryPolicy({
+        strategy: 'fixed',
+        baseDelayMs: 200,
+        maxDelayMs: 500,
+      });
+      const exponential = resolveRetryPolicy({
+        strategy: 'exponential',
+        baseDelayMs: 200,
+        maxDelayMs: 500,
+      });
+
+      expect(calculateRetryDelay(3, fixed)).toBe(200);
+      expect(calculateRetryDelay(1, exponential)).toBe(200);
+      expect(calculateRetryDelay(2, exponential)).toBe(400);
+      expect(calculateRetryDelay(3, exponential)).toBe(500);
+    });
+
+    it('applies optional jitter without exceeding the delay cap', () => {
+      const policy = resolveRetryPolicy({
+        strategy: 'fixed',
+        baseDelayMs: 100,
+        maxDelayMs: 110,
+        jitterRatio: 0.2,
+      });
+
+      expect(calculateRetryDelay(1, policy, () => 0)).toBe(80);
+      expect(calculateRetryDelay(1, policy, () => 1)).toBe(110);
     });
   });
 
@@ -87,15 +122,13 @@ describe('queue-policy', () => {
   });
 
   describe('buildDeadLetterRecord', () => {
-    it('captures the queue, job, attempts and classified reason', () => {
+    it('retains safe failure metadata without job payloads or stack traces', () => {
       const record = buildDeadLetterRecord({
         queueName: 'notification-queue',
         jobId: '42',
         jobName: 'email-notification',
-        jobData: { to: 'a@b.c' },
-        reason: 'connect ECONNREFUSED',
+        reason: 'connect ECONNREFUSED user@example.com token=secret-value',
         attemptsMade: 3,
-        stacktrace: ['Error: connect ECONNREFUSED', '  at send'],
         timestamp: 111,
         now: 999,
       });
@@ -104,33 +137,45 @@ describe('queue-policy', () => {
         originalQueue: 'notification-queue',
         originalJobId: '42',
         originalJobName: 'email-notification',
-        originalData: { to: 'a@b.c' },
-        failedReason: 'connect ECONNREFUSED',
+        failedReason: 'Job failed because a dependency was unreachable.',
         failureCategory: 'network',
+        errorCode: 'ECONNREFUSED',
         attemptsMade: 3,
         maxAttempts: DEFAULT_JOB_ATTEMPTS,
-        stacktrace: ['Error: connect ECONNREFUSED', '  at send'],
         timestamp: 111,
         failedAt: 999,
       });
     });
 
-    it('substitutes a reason and empty stacktrace when none are available', () => {
+    it('uses a safe generic reason when none is available', () => {
       const record = buildDeadLetterRecord({
         queueName: 'data-processing-queue',
         jobId: '7',
         jobName: 'data-export',
-        jobData: {},
         attemptsMade: 1,
         maxAttempts: 5,
         now: 123,
       });
 
-      expect(record.failedReason).toBe('Unknown failure');
+      expect(record.failedReason).toBe('Job failed with an unclassified error.');
       expect(record.failureCategory).toBe('unknown');
       expect(record.maxAttempts).toBe(5);
-      expect(record.stacktrace).toEqual([]);
       expect(record.failedAt).toBe(123);
+    });
+  });
+
+  describe('buildSafeErrorContext', () => {
+    it('extracts safe codes while excluding payload-like error content', () => {
+      const context = buildSafeErrorContext(
+        'ETIMEDOUT for patient Pat Example email pat@example.test bearer abc.def'
+      );
+
+      expect(context).toEqual({
+        failureCategory: 'timeout',
+        errorCode: 'ETIMEDOUT',
+        message: 'Job failed because a dependency timed out.',
+      });
+      expect(JSON.stringify(context)).not.toMatch(/Pat Example|pat@example|abc\.def/);
     });
   });
 
@@ -138,7 +183,7 @@ describe('queue-policy', () => {
     it('starts every category at zero', () => {
       const counts = emptyFailureCategoryCounts();
       expect(Object.keys(counts).sort()).toEqual(
-        ['contract', 'network', 'rate-limit', 'timeout', 'unknown', 'validation'].sort(),
+        ['contract', 'network', 'rate-limit', 'timeout', 'unknown', 'validation'].sort()
       );
       expect(Object.values(counts).every((value) => value === 0)).toBe(true);
     });

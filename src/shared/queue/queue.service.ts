@@ -2,8 +2,8 @@ import { Injectable, Logger } from '@nestjs/common';
 import { InjectQueue } from '@nestjs/bull';
 import { Queue, Job, JobOptions } from 'bull';
 import {
+  BACKGROUND_DEAD_LETTER_QUEUE,
   QueueName,
-  QueueConfig,
   REWARD_QUEUE,
   NOTIFICATION_QUEUE,
   TASK_VERIFICATION_QUEUE,
@@ -15,13 +15,18 @@ import {
   BulkTaskAssignmentJobData,
 } from '../../queue/queue.constants';
 import {
+  buildDeadLetterJobId,
+  buildBullBackoffOptions,
   DEFAULT_BACKOFF_MS,
   DEFAULT_JOB_ATTEMPTS,
+  RetryPolicy,
   FailureCategory,
   buildDeadLetterRecord,
-  classifyFailure,
+  buildSafeErrorContext,
+  DeadLetterRecord,
   emptyFailureCategoryCounts,
   isRetryExhausted,
+  resolveRetryPolicy,
 } from '../../queue/queue-policy';
 
 export interface QueueJobPayload<T = Record<string, unknown>> {
@@ -33,23 +38,24 @@ export interface QueueJobPayload<T = Record<string, unknown>> {
 export interface JobStatus {
   id: string;
   name: string;
-  data: any;
+  data: unknown;
   opts: JobOptions;
-  progress: number;
+  progress: unknown;
   processedOn?: number;
   finishedOn?: number;
   failedReason?: string;
-  stacktrace?: string[];
-  returnvalue?: any;
+  returnvalue?: unknown;
   attemptsMade: number;
   timestamp: number;
 }
 
 export interface QueueJobOptions extends JobOptions {
-  /** Maximum retry attempts for the job (overrides attempts) */
+  /** Total attempts including the initial attempt; retained for compatibility. */
   maxRetries?: number;
-  /** Base backoff delay in milliseconds for exponential backoff */
+  /** Base backoff delay in milliseconds. */
   backoffMs?: number;
+  /** Per-job override of the shared retry policy. */
+  retryPolicy?: Partial<RetryPolicy>;
 }
 
 export interface QueueStats {
@@ -78,7 +84,21 @@ export interface FailedJobRecord {
   maxAttempts: number;
   exhausted: boolean;
   failedAt?: number;
-  stacktrace: string[];
+  errorCode?: string;
+}
+
+export interface DeadLetterReviewRecord {
+  id: string;
+  originalQueue: QueueName;
+  originalJobId: string;
+  originalJobName: string;
+  failedReason: string;
+  failureCategory: FailureCategory;
+  errorCode?: string;
+  attemptsMade: number;
+  maxAttempts: number;
+  timestamp?: number;
+  failedAt: number;
 }
 
 /**
@@ -104,6 +124,7 @@ export interface FailureReport {
 export class QueueService {
   private readonly logger = new Logger(QueueService.name);
   private readonly queues: Map<QueueName, Queue>;
+  private static readonly monitoredQueues = new WeakSet<Queue>();
 
   constructor(
     @InjectQueue(REWARD_QUEUE) private rewardQueue: Queue,
@@ -113,6 +134,8 @@ export class QueueService {
     @InjectQueue(USER_ACTIVITY_QUEUE) private userActivityQueue: Queue,
     @InjectQueue(DATA_PROCESSING_QUEUE) private dataProcessingQueue: Queue,
     @InjectQueue(REWARD_DEAD_LETTER_QUEUE) private deadLetterQueue: Queue,
+    @InjectQueue(BACKGROUND_DEAD_LETTER_QUEUE)
+    private backgroundDeadLetterQueue: Queue<DeadLetterRecord>
   ) {
     this.queues = new Map<QueueName, Queue>([
       [REWARD_QUEUE, this.rewardQueue],
@@ -122,7 +145,38 @@ export class QueueService {
       [USER_ACTIVITY_QUEUE, this.userActivityQueue],
       [DATA_PROCESSING_QUEUE, this.dataProcessingQueue],
       [REWARD_DEAD_LETTER_QUEUE, this.deadLetterQueue],
+      [BACKGROUND_DEAD_LETTER_QUEUE, this.backgroundDeadLetterQueue],
     ]);
+
+    for (const [queueName, queue] of this.queues) {
+      if (
+        queueName === REWARD_QUEUE ||
+        queueName === REWARD_DEAD_LETTER_QUEUE ||
+        queueName === BACKGROUND_DEAD_LETTER_QUEUE
+      ) {
+        continue;
+      }
+      if (QueueService.monitoredQueues.has(queue)) {
+        continue;
+      }
+      QueueService.monitoredQueues.add(queue);
+
+      queue.on('failed', (job: Job, error: Error) => {
+        const maxAttempts = job.opts.attempts ?? DEFAULT_JOB_ATTEMPTS;
+        if (!isRetryExhausted(job.attemptsMade, maxAttempts)) {
+          return;
+        }
+
+        void this.moveJobToDeadLetter(queueName, job, error?.message).catch(
+          (deadLetterError: unknown) => {
+            this.logger.error(
+              `Failed to retain exhausted job ${job.id} from ${queueName} in the dead-letter queue`,
+              deadLetterError
+            );
+          }
+        );
+      });
+    }
   }
 
   /**
@@ -132,7 +186,7 @@ export class QueueService {
     queueName: QueueName,
     jobName: string,
     data: T,
-    options?: QueueJobOptions,
+    options?: QueueJobOptions
   ): Promise<Job<T>> {
     const queue = this.queues.get(queueName);
     if (!queue) {
@@ -140,31 +194,42 @@ export class QueueService {
     }
 
     try {
-      // Map our friendly options to bull JobOptions
-      const attempts = options?.maxRetries ?? options?.attempts ?? DEFAULT_JOB_ATTEMPTS;
-      const backoffDelay =
-        options?.backoffMs ?? (options?.backoff as any)?.delay ?? DEFAULT_BACKOFF_MS;
-
+      const {
+        maxRetries,
+        backoffMs,
+        retryPolicy: retryPolicyOverrides,
+        attempts: attemptsOverride,
+        backoff: backoffOverride,
+        ...jobOptions
+      } = options ?? {};
+      const inheritedBackoff =
+        typeof backoffOverride === 'object' && backoffOverride !== null
+          ? backoffOverride
+          : undefined;
+      const policy = resolveRetryPolicy({
+        ...retryPolicyOverrides,
+        maxAttempts: maxRetries ?? retryPolicyOverrides?.maxAttempts ?? attemptsOverride,
+        baseDelayMs:
+          backoffMs ??
+          retryPolicyOverrides?.baseDelayMs ??
+          inheritedBackoff?.delay ??
+          DEFAULT_BACKOFF_MS,
+        strategy:
+          retryPolicyOverrides?.strategy ??
+          (inheritedBackoff?.type === 'fixed' ? 'fixed' : 'exponential'),
+      });
       const job = await queue.add(jobName, data, {
-        attempts,
-        backoff: {
-          type: 'exponential',
-          delay: backoffDelay,
-        },
         removeOnComplete: 100,
-        removeOnFail: 50,
-        ...options,
+        ...jobOptions,
+        attempts: policy.maxAttempts,
+        backoff: buildBullBackoffOptions(policy),
+        removeOnFail: false,
       });
 
-      this.logger.log(
-        `Job ${jobName} added to queue ${queueName} with ID: ${job.id}`,
-      );
+      this.logger.log(`Job ${jobName} added to queue ${queueName} with ID: ${job.id}`);
       return job;
     } catch (error) {
-      this.logger.error(
-        `Failed to add job ${jobName} to queue ${queueName}:`,
-        error,
-      );
+      this.logger.error(`Failed to add job ${jobName} to queue ${queueName}:`, error);
       throw error;
     }
   }
@@ -174,14 +239,9 @@ export class QueueService {
    */
   async enqueueBulkTaskAssignment(
     data: BulkTaskAssignmentJobData,
-    options?: QueueJobOptions,
+    options?: QueueJobOptions
   ): Promise<Job<BulkTaskAssignmentJobData>> {
-    return this.addJob(
-      DATA_PROCESSING_QUEUE,
-      BULK_TASK_ASSIGNMENT_JOB,
-      data,
-      options,
-    );
+    return this.addJob(DATA_PROCESSING_QUEUE, BULK_TASK_ASSIGNMENT_JOB, data, options);
   }
 
   /**
@@ -191,7 +251,7 @@ export class QueueService {
     queueName: QueueName,
     jobName: string,
     data: T,
-    options?: JobOptions,
+    options?: JobOptions
   ): Promise<Job<T>> {
     return this.addJob(queueName, jobName, data, options);
   }
@@ -211,28 +271,25 @@ export class QueueService {
         return null;
       }
 
-      const state = await job.getState();
-      const progress = job.progress();
+      const progress: unknown = job.progress();
 
       return {
-        id: job.id!.toString(),
+        id: job.id?.toString() ?? 'unknown',
         name: job.name,
         data: job.data,
         opts: job.opts,
         progress,
         processedOn: job.processedOn,
         finishedOn: job.finishedOn,
-        failedReason: job.failedReason,
-        stacktrace: job.stacktrace,
+        failedReason: job.failedReason
+          ? buildSafeErrorContext(job.failedReason).message
+          : undefined,
         returnvalue: job.returnvalue,
         attemptsMade: job.attemptsMade,
         timestamp: job.timestamp,
       };
     } catch (error) {
-      this.logger.error(
-        `Failed to get job status for job ${jobId} in queue ${queueName}:`,
-        error,
-      );
+      this.logger.error(`Failed to get job status for job ${jobId} in queue ${queueName}:`, error);
       throw error;
     }
   }
@@ -253,7 +310,7 @@ export class QueueService {
         queue.getCompleted(),
         queue.getFailed(),
         queue.getDelayed(),
-        queue.getPaused(),
+        queue.getPausedCount(),
       ]);
 
       return {
@@ -262,13 +319,10 @@ export class QueueService {
         completed: completed.length,
         failed: failed.length,
         delayed: delayed.length,
-        paused: paused.length,
+        paused,
       };
     } catch (error) {
-      this.logger.error(
-        `Failed to get stats for queue ${queueName}:`,
-        error,
-      );
+      this.logger.error(`Failed to get stats for queue ${queueName}:`, error);
       throw error;
     }
   }
@@ -334,10 +388,7 @@ export class QueueService {
       this.logger.log(`Job ${jobId} retried in queue ${queueName}`);
       return job;
     } catch (error) {
-      this.logger.error(
-        `Failed to retry job ${jobId} in queue ${queueName}:`,
-        error,
-      );
+      this.logger.error(`Failed to retry job ${jobId} in queue ${queueName}:`, error);
       throw error;
     }
   }
@@ -360,10 +411,7 @@ export class QueueService {
       await job.remove();
       this.logger.log(`Job ${jobId} cancelled in queue ${queueName}`);
     } catch (error) {
-      this.logger.error(
-        `Failed to cancel job ${jobId} in queue ${queueName}:`,
-        error,
-      );
+      this.logger.error(`Failed to cancel job ${jobId} in queue ${queueName}:`, error);
       throw error;
     }
   }
@@ -371,14 +419,17 @@ export class QueueService {
   /**
    * Move failed job to dead letter queue
    */
-  async moveToDeadLetter(
-    queueName: QueueName,
-    jobId: string,
-    reason?: string,
-  ): Promise<void> {
+  async moveToDeadLetter(queueName: QueueName, jobId: string, reason?: string): Promise<void> {
     const queue = this.queues.get(queueName);
     if (!queue) {
       throw new Error(`Queue ${queueName} not found`);
+    }
+    if (
+      queueName === REWARD_QUEUE ||
+      queueName === REWARD_DEAD_LETTER_QUEUE ||
+      queueName === BACKGROUND_DEAD_LETTER_QUEUE
+    ) {
+      throw new Error(`Cannot use the generic dead-letter queue for ${queueName}`);
     }
 
     try {
@@ -387,33 +438,81 @@ export class QueueService {
         throw new Error(`Job ${jobId} not found in queue ${queueName}`);
       }
 
-      // Add to dead letter queue with failure information (root cause included)
-      const record = buildDeadLetterRecord({
-        queueName,
-        jobId,
-        jobName: job.name,
-        jobData: job.data,
-        reason: reason || job.failedReason,
-        attemptsMade: job.attemptsMade,
-        maxAttempts: job.opts?.attempts ?? DEFAULT_JOB_ATTEMPTS,
-        stacktrace: job.stacktrace,
-        timestamp: job.timestamp,
-      });
-      await this.deadLetterQueue.add('failed-job', record);
-
-      // Remove from original queue
-      await job.remove();
-      
-      this.logger.log(
-        `Job ${jobId} moved to dead letter queue from ${queueName}`,
-      );
+      await this.moveJobToDeadLetter(queueName, job, reason);
     } catch (error) {
-      this.logger.error(
-        `Failed to move job ${jobId} to dead letter queue:`,
-        error,
-      );
+      this.logger.error(`Failed to move job ${jobId} to dead letter queue:`, error);
       throw error;
     }
+  }
+
+  private async moveJobToDeadLetter(
+    queueName: QueueName,
+    job: Job,
+    reason?: string
+  ): Promise<void> {
+    const jobId = job.id?.toString();
+    if (!jobId) {
+      throw new Error(`Cannot dead-letter job without an id from ${queueName}`);
+    }
+
+    const record = buildDeadLetterRecord({
+      queueName,
+      jobId,
+      jobName: job.name,
+      reason: reason || job.failedReason,
+      attemptsMade: job.attemptsMade,
+      maxAttempts: job.opts?.attempts ?? DEFAULT_JOB_ATTEMPTS,
+      timestamp: job.timestamp,
+    });
+
+    await this.backgroundDeadLetterQueue.add('failed-job', record, {
+      jobId: buildDeadLetterJobId(queueName, jobId),
+      removeOnComplete: false,
+      removeOnFail: false,
+    });
+    await job.remove();
+
+    this.logger.warn(
+      `Dead-lettered exhausted job ${jobId} from ${queueName} after ${record.attemptsMade}/${record.maxAttempts} attempts [${record.failureCategory}${record.errorCode ? `/${record.errorCode}` : ''}]`
+    );
+  }
+
+  async listDeadLetters(
+    page = 1,
+    limit = 20
+  ): Promise<{
+    data: DeadLetterReviewRecord[];
+    page: number;
+    limit: number;
+    total: number;
+  }> {
+    const start = (page - 1) * limit;
+    const [jobs, total] = await Promise.all([
+      this.backgroundDeadLetterQueue.getWaiting(start, start + limit - 1),
+      this.backgroundDeadLetterQueue.getWaitingCount(),
+    ]);
+
+    return {
+      data: jobs.map((job) => {
+        const record = job.data;
+        return {
+          id: job.id?.toString() ?? 'unknown',
+          originalQueue: record.originalQueue,
+          originalJobId: record.originalJobId,
+          originalJobName: record.originalJobName,
+          failedReason: record.failedReason,
+          failureCategory: record.failureCategory,
+          errorCode: record.errorCode,
+          attemptsMade: record.attemptsMade,
+          maxAttempts: record.maxAttempts,
+          timestamp: record.timestamp,
+          failedAt: record.failedAt,
+        };
+      }),
+      page,
+      limit,
+      total,
+    };
   }
 
   /**
@@ -432,11 +531,18 @@ export class QueueService {
    */
   async reapExhaustedJobs(
     queueName: QueueName,
-    options: { limit?: number } = {},
+    options: { limit?: number } = {}
   ): Promise<ReapResult> {
     const queue = this.queues.get(queueName);
     if (!queue) {
       throw new Error(`Queue ${queueName} not found`);
+    }
+    if (
+      queueName === REWARD_QUEUE ||
+      queueName === REWARD_DEAD_LETTER_QUEUE ||
+      queueName === BACKGROUND_DEAD_LETTER_QUEUE
+    ) {
+      throw new Error(`Cannot reap exhausted jobs from ${queueName}`);
     }
 
     const limit = options.limit ?? 1000;
@@ -455,13 +561,13 @@ export class QueueService {
           continue;
         }
 
-        await this.moveToDeadLetter(queueName, jobId, job.failedReason);
+        await this.moveJobToDeadLetter(queueName, job, job.failedReason);
         moved.push(jobId);
       }
 
       if (moved.length > 0) {
         this.logger.log(
-          `Reaped ${moved.length} exhausted job(s) from ${queueName} into the dead letter queue`,
+          `Reaped ${moved.length} exhausted job(s) from ${queueName} into the dead letter queue`
         );
       }
 
@@ -487,7 +593,7 @@ export class QueueService {
    */
   async getFailureReport(
     queueName: QueueName,
-    options: { limit?: number } = {},
+    options: { limit?: number } = {}
   ): Promise<FailureReport> {
     const queue = this.queues.get(queueName);
     if (!queue) {
@@ -499,24 +605,21 @@ export class QueueService {
       const failed = await queue.getFailed(0, limit);
       const byCategory = emptyFailureCategoryCounts();
       const records: FailedJobRecord[] = failed.map((job) => {
-        const failedReason =
-          job.failedReason && job.failedReason.trim().length > 0
-            ? job.failedReason
-            : 'Unknown failure';
+        const errorContext = buildSafeErrorContext(job.failedReason);
         const maxAttempts = job.opts?.attempts ?? DEFAULT_JOB_ATTEMPTS;
-        const failureCategory = classifyFailure(failedReason);
+        const failureCategory = errorContext.failureCategory;
         byCategory[failureCategory] += 1;
 
         return {
           id: job.id?.toString() ?? 'unknown',
           name: job.name,
-          failedReason,
+          failedReason: errorContext.message,
           failureCategory,
+          errorCode: errorContext.errorCode,
           attemptsMade: job.attemptsMade,
           maxAttempts,
           exhausted: isRetryExhausted(job.attemptsMade, maxAttempts),
           failedAt: job.finishedOn,
-          stacktrace: job.stacktrace ?? [],
         };
       });
 
@@ -548,7 +651,7 @@ export class QueueService {
       await queue.clean(0, 'failed');
       await queue.clean(0, 'wait');
       await queue.clean(0, 'delayed');
-      
+
       this.logger.log(`Queue ${queueName} cleared`);
     } catch (error) {
       this.logger.error(`Failed to clear queue ${queueName}:`, error);
@@ -599,7 +702,7 @@ export class QueueService {
     queueName: QueueName,
     status: 'waiting' | 'active' | 'completed' | 'failed' | 'delayed',
     start?: number,
-    end?: number,
+    end?: number
   ): Promise<Job[]> {
     const queue = this.queues.get(queueName);
     if (!queue) {
@@ -609,10 +712,7 @@ export class QueueService {
     try {
       return await queue.getJobs([status], start, end);
     } catch (error) {
-      this.logger.error(
-        `Failed to get ${status} jobs from queue ${queueName}:`,
-        error,
-      );
+      this.logger.error(`Failed to get ${status} jobs from queue ${queueName}:`, error);
       throw error;
     }
   }
