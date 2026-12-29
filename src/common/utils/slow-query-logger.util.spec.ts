@@ -63,6 +63,56 @@ describe('withSlowQueryLogging', () => {
     expect(warn).toHaveBeenCalledWith('[slow-query] search took 300ms (threshold 200ms)');
   });
 
+  it('warns one millisecond over the threshold (boundary)', async () => {
+    clock(0, 201);
+
+    await withSlowQueryLogging('boundary', async () => 'ok', 200);
+
+    expect(warn).toHaveBeenCalledWith('[slow-query] boundary took 201ms (threshold 200ms)');
+  });
+
+  it('returns null and undefined results unchanged', async () => {
+    clock(0, 10);
+    await expect(withSlowQueryLogging<null>('nullResult', async () => null, 200)).resolves.toBeNull();
+    clock(0, 10);
+    await expect(
+      withSlowQueryLogging<undefined>('undefinedResult', async () => undefined, 200),
+    ).resolves.toBeUndefined();
+
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('handles an empty label and an empty array result', async () => {
+    clock(0, 500);
+
+    await expect(withSlowQueryLogging('', async () => [], 200)).resolves.toEqual([]);
+    expect(warn).toHaveBeenCalledWith('[slow-query]  took 500ms (threshold 200ms)');
+  });
+
+  it('warns for any positive duration when the threshold is 0 (boundary)', async () => {
+    clock(0, 1);
+
+    await withSlowQueryLogging('zeroThreshold', async () => 'ok', 0);
+
+    expect(warn).toHaveBeenCalledWith('[slow-query] zeroThreshold took 1ms (threshold 0ms)');
+  });
+
+  it('rethrows without logging when a fast query fails', async () => {
+    clock(0, 10);
+
+    await expect(
+      withSlowQueryLogging(
+        'failing',
+        async () => {
+          throw new Error('query failed');
+        },
+        200,
+      ),
+    ).rejects.toThrow('query failed');
+
+    expect(warn).not.toHaveBeenCalled();
+  });
+
   it('never writes to the console', async () => {
     clock(0, 900);
 
